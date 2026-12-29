@@ -1,0 +1,99 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index d4d151e22b2463e55681acda4fa3b24fc984782c..9a3aa0c3f0ab24162de26c146a32942b6954c3cd 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -11192,9 +11192,18 @@ final class V3SideStoreService: NSObject {
+             result["pairingPlacement"] = outcome.rawValue
+             return result
+         case "settingsGet":
+-            return V3BackendCommands.settingsGet()
++            var settings = V3BackendCommands.settingsGet()
++            settings["remoteReachable"] = ConnectionConfig.shared.remoteReachable
++            return settings
+         case "settingsSet":
++            let previousIP = ConnectionConfig.shared.remoteServerIp
+             try V3BackendCommands.settingsSet(payload: payload)
++            if let key = payload["key"] as? String, ["RemoteServerIp", "useLocalVPN"].contains(key) {
++                if previousIP != ConnectionConfig.shared.remoteServerIp {
++                    ConnectionConfig.shared.remoteReachable = false
++                }
++                await minimuxer.network.refreshEndpoint()
++            }
+             return try snapshot()
+         case "anisetteList":
+             return ["servers": await V3BackendCommands.anisetteList()]
+@@ -15527,9 +15536,17 @@ enum V3BackendCommands {
+         "isBackgroundRefreshEnabled", "keepSigningCertsAfterLogout", "keepAnisetteDataAfterLogout",
+         "keepAnisetteHeadersAfterLogout", "keepSideSignHeadersAfterLogout"]
+     static let stringSettings: Set<String> = ["textInputSideJITServerurl", "menuAnisetteURL", "menuAnisetteList",
+-        "betaUdpatesTrack", "minimuxerGatewayBackend", "textInputAnisetteURL"]
++        "betaUdpatesTrack", "minimuxerGatewayBackend", "textInputAnisetteURL", "RemoteServerIp"]
+     static let intSettings: Set<String> = ["remotePairingPortOverride", "deviceProbeTimeoutOverride"]
+
++    private static func validRemoteIP(_ ip: String) -> Bool {
++        guard !ip.utf8.contains(0) else { return false }
++        var v4 = in_addr()
++        var v6 = in6_addr()
++        return inet_pton(AF_INET, ip, &v4) == 1 ||
++            (UserDefaults.standard.bool(forKey: "acceptIPv6ConnectionConfig") && inet_pton(AF_INET6, ip, &v6) == 1)
++    }
++
+     static func settingsGet() -> [String: Any] {
+         var bools: [String: Bool] = [:]
+         for key in boolSettings { bools[key] = UserDefaults.standard.bool(forKey: key) }
+@@ -15550,6 +15567,15 @@ enum V3BackendCommands {
+         guard let key = payload["key"] as? String else { throw V3SideStoreServiceError.invalidRequest }
+         if boolSettings.contains(key) {
+             guard let value = V3WireContract.strictBool(payload["bool"]) else { throw V3SideStoreServiceError.invalidRequest }
++            if key == "useLocalVPN", !value {
++                guard let ip = UserDefaults.standard.string(forKey: "RemoteServerIp"), validRemoteIP(ip) else {
++                    throw V3SideStoreServiceError.invalidRequest
++                }
++            }
++            if key == "acceptIPv6ConnectionConfig", !value, !UserDefaults.standard.bool(forKey: "useLocalVPN"),
++               UserDefaults.standard.string(forKey: "RemoteServerIp")?.contains(":") == true {
++                throw V3SideStoreServiceError.invalidRequest
++            }
+             if key == "customizeAppExtensions" {
+                 // Explicit host choice only: do not recreate the old automatic excess-removal policy.
+                 UserDefaults.standard.customizeAppExtensions = value ? .promptUser : .keepAll
+@@ -15561,6 +15587,12 @@ enum V3BackendCommands {
+             WidgetDataManager.shared.isVerboseLoggingEnabled = value
+         } else if stringSettings.contains(key) {
+             guard let value = payload["string"] as? String else { throw V3SideStoreServiceError.invalidRequest }
++            if key == "RemoteServerIp" {
++                guard validRemoteIP(value) else { throw V3SideStoreServiceError.invalidRequest }
++                UserDefaults.standard.set(value, forKey: key)
++                UserDefaults.standard.set(false, forKey: "useLocalVPN")
++                return
++            }
+             if value.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+             else { UserDefaults.standard.set(value, forKey: key) }
+         } else if intSettings.contains(key) {
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index d9f39c8c8f98e1e97fba6689869723ef586c8e49..7fc65c22071188449d0c99ef5fc0053f6217fd92 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -442,11 +442,20 @@ final class PipelineRunner: Sendable
+                     case .failure(let error): throw error
+                     }
+                 } else {
+-                    // Remote and unconfigured routes retain their original
+-                    // one-shot behavior, without a new local-VPN grace deadline.
++                    // A cold launch may have no published endpoint yet.
++                    if initialMode == .remoteServer {
++                        await minimuxer.network.refreshEndpoint()
++                        try checkReadinessOwnership()
++                        guard transportObservationConfiguration == .capture() else {
++                            throw OperationError.invalidOperationContext("Remote endpoint changed during readiness.")
++                        }
++                    }
+                     let nativeResult = await transportCore.isReady(
+                         withNetworkCheck: true, withDDIMountCheck: false)
+                     if case .failure(let error) = nativeResult { throw error }
++                    if initialMode == .remoteServer, case .success(false) = nativeResult {
++                        throw OperationError.minimuxerNotStarted(reason: "Remote device readiness was not confirmed.")
++                    }
+                     if case .success(true) = nativeResult {
+                         try group.recordTransportReady(nativeReady: true,
+                             configurationUnchanged: transportObservationConfiguration == .capture(),

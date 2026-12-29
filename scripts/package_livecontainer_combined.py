@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import struct
 import subprocess
@@ -77,14 +78,18 @@ def adapt(text):
     return adapt_combined_packaging(text)
 
 
-def build_dylibify(output):
+def build_dylibify(output, guest_runner=None):
     """Compile reviewed, repository-owned source; never run a downloaded binary."""
     source = Path(__file__).resolve().parent / 'vendor/dylibify/main.m'
     expected = '25af0f03181177f1833247ec2385e92ebb82f0f6a9f0e3af43279ec5eb3b03e7'
     if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
         raise ValueError('reviewed dylibify source hash differs')
-    subprocess.run(['xcrun', 'clang', str(source), '-framework', 'Foundation',
-                    '-fobjc-arc', '-o', str(output)], check=True)
+    if guest_runner:
+        source = source.relative_to(Path.cwd())
+        output = output.relative_to(Path.cwd())
+    command = ['xcrun', 'clang', str(source), '-framework', 'Foundation',
+               '-fobjc-arc', '-o', str(output)]
+    subprocess.run([guest_runner, shlex.join(command)] if guest_runner else command, check=True)
     return {'source_sha256': expected,
             'executable_sha256': hashlib.sha256(output.read_bytes()).hexdigest()}
 
@@ -374,7 +379,25 @@ def verify(path, side_product=None):
     return result
 
 
-def package(root, host, side, output):
+def guest_recipe(recipe, work, runner):
+    """Keep Darwin-only commands in their original order, batching adjacent plist edits."""
+    commands = []
+    pending = []
+    for line in recipe.splitlines():
+        if line.startswith(('/usr/libexec/PlistBuddy ', './dylibify ')):
+            pending.append(line)
+            continue
+        if pending and line.strip():
+            script = 'set -e\ncd ' + shlex.quote(str(work)) + '\n' + '\n'.join(pending)
+            commands.append(shlex.join([runner, script]))
+            pending.clear()
+        commands.append(line.replace("sed -i '' ", "sed -i "))
+    if pending:
+        raise ValueError('Unexpected terminal Darwin command in packaging recipe')
+    return '\n'.join(commands) + '\n'
+
+
+def package(root, host, side, output, *, guest_runner=None):
     for product in (host, side):
         if not (product / 'Info.plist').exists():
             raise ValueError(f'Build product missing: {product}')
@@ -390,9 +413,12 @@ def package(root, host, side, output):
     subprocess.run(['zip', '-qry', str(side_ipa), 'Payload'], cwd=side_stage.parent, check=True)
     upstream = (root / '.github/build_github.sh').read_text()
     converter = root / 'verified-dylibify'
-    converter_evidence = build_dylibify(converter)
+    converter_evidence = build_dylibify(converter, guest_runner) if guest_runner else build_dylibify(converter)
     script = root / 'combined-build.sh'
-    script.write_text(adapt(upstream))
+    recipe = adapt(upstream)
+    if guest_runner:
+        recipe = guest_recipe(recipe, root.relative_to(Path.cwd()), guest_runner)
+    script.write_text(recipe)
     env = dict(os.environ, archive_path='combined', scheme='LiveContainer',
                PATCHED_SIDESTORE_IPA=str(side_ipa), COMBINED_PACKAGER=str(Path(__file__).resolve()),
                VERIFIED_DYLIBIFY=str(converter))

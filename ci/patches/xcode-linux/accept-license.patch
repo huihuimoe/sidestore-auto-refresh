@@ -1,0 +1,713 @@
+diff --git a/src/build_idroid.sh b/src/build_idroid.sh
+index 8806951..883cce5 100755
+--- a/src/build_idroid.sh
++++ b/src/build_idroid.sh
+@@ -13,7 +13,7 @@
+ set -euo pipefail
+
+ IDROID_REPO="https://github.com/tiann/iDroid.git"
+-IDROID_COMMIT="1a7bdada05131e92e64c99215f5cbeb6381c6528"
++IDROID_COMMIT="6ca1462cb10876e7dbf33c300a2ee5b532a08e8b"
+ GO_FALLBACK_VERSION="go1.26.0"
+
+ WORK_DIR="${IDROID_WORK_DIR:-/tmp/idroid-work}"
+diff --git a/src/run_guest.py b/src/run_guest.py
+index a7aa85e..aa3c46a 100644
+--- a/src/run_guest.py
++++ b/src/run_guest.py
+@@ -4,8 +4,10 @@
+ from __future__ import annotations
+
+ import os
++import plistlib
+ import re
+ import shlex
++import shutil
+ import signal
+ import subprocess
+ import sys
+@@ -217,22 +219,12 @@ fi
+
+ GUEST_CMD="$*"
+ SCRATCH_DIR="$(mktemp -d "$WORK_DIR/run-scratch.XXXXXX")"
+-LAUNCHD_LOG="$SCRATCH_DIR/launchd.log"
+-LAUNCHD_PID=""
+
+ cleanup() {{
+-  if [[ -n "$LAUNCHD_PID" ]]; then
+-    kill -9 "-$LAUNCHD_PID" 2>/dev/null || kill -9 "$LAUNCHD_PID" 2>/dev/null || true
+-    wait "$LAUNCHD_PID" 2>/dev/null || true
+-  fi
+   rm -rf "$SCRATCH_DIR"
+ }}
+ trap cleanup EXIT INT TERM
+
+-setsid "$IKERNEL" --root "$ROOT_DIR" --panel-port 0 {quoted_env_args} /sbin/launchd >"$LAUNCHD_LOG" 2>&1 </dev/null &
+-LAUNCHD_PID=$!
+-sleep 2
+-
+ rc=0
+ "$IKERNEL" --root "$ROOT_DIR" --scratch "$SCRATCH_DIR" --panel-port 0 \\
+   {quoted_env_args} \\
+@@ -267,6 +259,140 @@ def _pump_stream(stream, log_file=None) -> None:
+             pass
+
+
++_CI_JOB_LABEL = "dev.idroid.ci-build"
++_CI_JOB_KEY = "/System/Library/LaunchDaemons/dev.idroid.ci-build.plist"
++_CI_JOB_GUEST_DIR = "/private/var/idroid-ci"
++
++
++def _write_atomic(path: Path, data: bytes, mode: int | None = None) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(path.name + ".tmp")
++    tmp.write_bytes(data)
++    if mode is not None:
++        try:
++            os.chmod(tmp, mode)
++        except OSError:
++            pass
++    os.replace(tmp, path)
++
++
++def _drain_log_file(path: Path, offset: int, cmd_log_fh=None) -> int:
++    if not path.is_file():
++        return offset
++    try:
++        with open(path, "rb") as fh:
++            fh.seek(offset)
++            chunk = fh.read()
++    except OSError:
++        return offset
++    if not chunk:
++        return offset
++    text = chunk.decode("utf-8", errors="replace")
++    sys.stdout.write(text)
++    sys.stdout.flush()
++    if cmd_log_fh is not None:
++        try:
++            cmd_log_fh.write(text)
++            cmd_log_fh.flush()
++        except OSError:
++            pass
++    return offset + len(chunk)
++
++
++def _dump_tail(label: str, path: Path, max_lines: int = 80) -> None:
++    if not path.is_file():
++        return
++    try:
++        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
++    except OSError:
++        return
++    if not lines:
++        return
++    tail = "\n".join(lines[-max_lines:])
++    sys.stderr.write(f"[run_guest] --- {label} (last {min(len(lines), max_lines)} lines) ---\n{tail}\n")
++    sys.stderr.flush()
++
++
++def _stage_launchd_ci_job(
++    root_dir: Path,
++    *,
++    effective_command: str,
++    guest_workdir: str,
++    proxy_env: Mapping[str, str] | None,
++    warmup_seconds: float,
++) -> tuple[Path, bytes, Path, Path]:
++    """Register a one-shot LaunchDaemon inside the single ikernel /sbin/launchd session."""
++    host_job_dir = root_dir / "private" / "var" / "idroid-ci"
++    if host_job_dir.exists():
++        shutil.rmtree(host_job_dir)
++    host_job_dir.mkdir(parents=True, exist_ok=True)
++    try:
++        os.chmod(host_job_dir, 0o755)
++    except OSError:
++        pass
++
++    exports = [
++        f"PATH={shlex.quote(GUEST_XCODE_PATH)}",
++        f"DEVELOPER_DIR={shlex.quote(GUEST_DEVELOPER_DIR)}",
++        "HOME=/var/root",
++        "TMPDIR=/private/tmp",
++        "SSL_CERT_FILE=/private/etc/ssl/cert.pem",
++        "SWIFTBUILD_LAUNCH_IN_PROCESS=1",
++        "XCBUILD_LAUNCH_IN_PROCESS=1",
++    ]
++    if proxy_env:
++        for key, val in proxy_env.items():
++            if key not in _IKERNEL_DEFAULT_ENV_KEYS:
++                exports.append(f"{key}={shlex.quote(val)}")
++
++    sleep_secs = max(1, int(round(warmup_seconds)))
++    run_script = (
++        "#!/bin/sh\n"
++        f"export {' '.join(exports)}\n"
++        f"exec >{_CI_JOB_GUEST_DIR}/output.log 2>&1\n"
++        f"touch {_CI_JOB_GUEST_DIR}/started\n"
++        f"sleep {sleep_secs}\n"
++        "rc=1\n"
++        "finish() {\n"
++        f"  printf '%s\\n' \"$rc\" > {_CI_JOB_GUEST_DIR}/exit.code.tmp\n"
++        f"  mv {_CI_JOB_GUEST_DIR}/exit.code.tmp {_CI_JOB_GUEST_DIR}/exit.code\n"
++        "}\n"
++        "trap finish EXIT\n"
++        f"cd {shlex.quote(guest_workdir)}\n"
++        f"if /bin/sh -c {shlex.quote(effective_command)}; then\n"
++        "  rc=0\n"
++        "else\n"
++        "  rc=$?\n"
++        "fi\n"
++        "exit \"$rc\"\n"
++    )
++    run_script_path = host_job_dir / "run.sh"
++    _write_atomic(run_script_path, run_script.encode("utf-8"), mode=0o755)
++
++    job = {
++        "Label": _CI_JOB_LABEL,
++        "ProgramArguments": ["/bin/sh", f"{_CI_JOB_GUEST_DIR}/run.sh"],
++        "UserName": "root",
++        "RunAtLoad": True,
++        "KeepAlive": False,
++        "StandardOutPath": f"{_CI_JOB_GUEST_DIR}/launchd-stdout.log",
++        "StandardErrorPath": f"{_CI_JOB_GUEST_DIR}/launchd-stdout.log",
++    }
++
++    cache_path = root_dir / "System" / "Library" / "xpc" / "launchd.plist"
++    orig_cache_bytes = cache_path.read_bytes()
++    fmt = plistlib.FMT_BINARY if orig_cache_bytes.startswith(b"bplist") else plistlib.FMT_XML
++    doc = plistlib.loads(orig_cache_bytes)
++    if not isinstance(doc, dict) or not isinstance(doc.get("LaunchDaemons"), dict):
++        raise RuntimeError(f"Unexpected launchd.plist structure at {cache_path}")
++    doc["LaunchDaemons"][_CI_JOB_KEY] = job
++    _write_atomic(cache_path, plistlib.dumps(doc, fmt=fmt), mode=0o444)
++
++    plist_path = root_dir / "System" / "Library" / "LaunchDaemons" / "dev.idroid.ci-build.plist"
++    _write_atomic(plist_path, plistlib.dumps(job, fmt=plistlib.FMT_XML), mode=0o444)
++    return host_job_dir, orig_cache_bytes, cache_path, plist_path
++
++
+ def run_guest_command(
+     *,
+     ikernel_path: Path,
+@@ -278,10 +404,10 @@ def run_guest_command(
+     proxy_env: Mapping[str, str] | None = None,
+     extra_xcodebuild_flags: Sequence[str] = (),
+     boot_launchd: bool = True,
+-    launchd_warmup_seconds: float = 2.0,
++    launchd_warmup_seconds: float = 3.0,
+     log_output_path: Path | None = None,
+ ) -> int:
+-    """Boot headless launchd under setsid ikernel, run command, stream logs, and return exit code."""
++    """Run command inside a single ikernel /sbin/launchd session (shared Mach IPC/XPC)."""
+     effective_command = inject_xcodebuild_defaults(command, extra_flags=extra_xcodebuild_flags)
+     timeout_seconds = max(0.1, float(timeout_minutes) * 60.0)
+     scratch_dir = work_dir / f"scratch-{os.getpid()}-{int(time.time())}"
+@@ -293,16 +419,34 @@ def run_guest_command(
+     reader_thread: threading.Thread | None = None
+     launchd_log_fh = None
+     cmd_log_fh = None
++    staged_launchd: tuple[Path, bytes, Path, Path] | None = None
+
+     try:
+         if log_output_path is not None:
+             log_output_path.parent.mkdir(parents=True, exist_ok=True)
+             cmd_log_fh = open(log_output_path, "w", encoding="utf-8")
+
+-        if boot_launchd:
++        cache_path = root_dir / "System" / "Library" / "xpc" / "launchd.plist"
++        if boot_launchd and cache_path.is_file():
++            staged_launchd = _stage_launchd_ci_job(
++                root_dir,
++                effective_command=effective_command,
++                guest_workdir=guest_workspace,
++                proxy_env=proxy_env,
++                warmup_seconds=launchd_warmup_seconds,
++            )
++            host_job_dir = staged_launchd[0]
++            output_log = host_job_dir / "output.log"
++            started_marker = host_job_dir / "started"
++            exit_marker = host_job_dir / "exit.code"
++
+             launchd_cmd = build_ikernel_launchd_command(
+                 ikernel_path, root_dir, proxy_env=proxy_env
+             )
++            print(
++                f"[run_guest] Executing under single-ikernel /sbin/launchd: {effective_command}",
++                flush=True,
++            )
+             launchd_log_fh = open(launchd_log_path, "wb")
+             popen_kwargs: dict = {
+                 "stdin": subprocess.DEVNULL,
+@@ -318,14 +462,57 @@ def run_guest_command(
+             register_guest_process(
+                 pid=launchd_proc.pid, pgid=launchd_pgid, work_dir=work_dir
+             )
+-            if launchd_warmup_seconds > 0:
+-                time.sleep(launchd_warmup_seconds)
++
++            offset = 0
++            start_monotonic = time.monotonic()
++            startup_deadline = start_monotonic + min(90.0, timeout_seconds)
++            deadline = start_monotonic + timeout_seconds
++
++            while True:
++                offset = _drain_log_file(output_log, offset, cmd_log_fh)
++                if exit_marker.is_file():
++                    time.sleep(0.1)
++                    offset = _drain_log_file(output_log, offset, cmd_log_fh)
++                    raw_rc = exit_marker.read_text(encoding="utf-8", errors="replace").strip()
++                    exit_code = int(raw_rc) if raw_rc.lstrip("-").isdigit() else 1
++                    if exit_code != 0:
++                        _dump_tail("launchd.log", launchd_log_path)
++                        _dump_tail("launchd-stdout.log", host_job_dir / "launchd-stdout.log")
++                    return exit_code
++
++                if launchd_proc.poll() is not None:
++                    offset = _drain_log_file(output_log, offset, cmd_log_fh)
++                    sys.stderr.write(
++                        f"[run_guest] ERROR: ikernel /sbin/launchd exited early (rc={launchd_proc.returncode}).\n"
++                    )
++                    _dump_tail("launchd.log", launchd_log_path)
++                    _dump_tail("launchd-stdout.log", host_job_dir / "launchd-stdout.log")
++                    return int(launchd_proc.returncode or 1)
++
++                now = time.monotonic()
++                if not started_marker.exists() and now > startup_deadline:
++                    sys.stderr.write(
++                        "[run_guest] ERROR: LaunchDaemon dev.idroid.ci-build did not start within 90s.\n"
++                    )
++                    _dump_tail("launchd.log", launchd_log_path)
++                    _dump_tail("launchd-stdout.log", host_job_dir / "launchd-stdout.log")
++                    return 124
++
++                if now > deadline:
++                    sys.stderr.write(
++                        f"[run_guest] ERROR: Guest command exceeded timeout ({timeout_minutes} minutes); "
++                        "killing process group.\n"
++                    )
++                    _dump_tail("launchd.log", launchd_log_path)
++                    return 124
++
++                time.sleep(0.2)
+
+         exec_cmd = build_ikernel_exec_command(
+             ikernel_path,
+             root_dir,
+             effective_command,
+-            scratch_dir=scratch_dir if boot_launchd else None,
++            scratch_dir=None,
+             guest_workdir=guest_workspace,
+             proxy_env=proxy_env,
+         )
+@@ -370,6 +557,16 @@ def run_guest_command(
+             reader_thread.join(timeout=1.0)
+         if launchd_proc is not None:
+             _kill_process_group(launchd_proc)
++        if staged_launchd is not None:
++            _, orig_cache_bytes, orig_cache_path, plist_path = staged_launchd
++            try:
++                _write_atomic(orig_cache_path, orig_cache_bytes, mode=0o444)
++            except OSError:
++                pass
++            try:
++                plist_path.unlink(missing_ok=True)
++            except OSError:
++                pass
+         if cmd_log_fh is not None:
+             try:
+                 cmd_log_fh.close()
+diff --git a/src/stage_rootfs.py b/src/stage_rootfs.py
+index 83b5998..69a4bbd 100644
+--- a/src/stage_rootfs.py
++++ b/src/stage_rootfs.py
+@@ -32,7 +32,7 @@ from src.range_zip64 import (
+ )
+
+ REPO_ROOT = Path(__file__).resolve().parent.parent
+-IDROID_COMMIT = "1a7bdada05131e92e64c99215f5cbeb6381c6528"
++IDROID_COMMIT = "6ca1462cb10876e7dbf33c300a2ee5b532a08e8b"
+ GUEST_WORKSPACE_PATH = "/work/workspace"
+ HOST_CA_CANDIDATES = (
+     "/etc/ssl/certs/ca-certificates.crt",
+@@ -669,6 +669,44 @@ def _file_sha256(path: Path) -> str:
+     return hasher.hexdigest().lower()
+
+
++def _extract_xcode_xip(archive_path: Path, apps_dir: Path) -> Path:
++    """Extract a verified local Xcode .xip directly into Applications/ via unxip."""
++    unxip_bin = shutil.which("unxip")
++    if not unxip_bin:
++        raise RuntimeError("Direct .xip extraction requires 'unxip' on PATH.")
++    apps_dir.mkdir(parents=True, exist_ok=True)
++    print(f"[stage_rootfs] Extracting {archive_path} directly into {apps_dir} via unxip", flush=True)
++    subprocess.run([unxip_bin, str(archive_path), str(apps_dir)], check=True)
++    xcode_app = apps_dir / "Xcode.app"
++    if not (xcode_app / "Contents" / "Info.plist").is_file():
++        for candidate in sorted(apps_dir.glob("Xcode*.app")):
++            if (candidate / "Contents" / "Info.plist").is_file():
++                if xcode_app.exists():
++                    shutil.rmtree(xcode_app)
++                candidate.rename(xcode_app)
++                break
++    if not (xcode_app / "Contents" / "Info.plist").is_file():
++        raise RuntimeError(f"unxip did not produce a valid {xcode_app}/Contents/Info.plist")
++    # Drop unused simulator/watch/tv/vision platforms to save runner disk space.
++    dev = xcode_app / "Contents" / "Developer"
++    for rel in (
++        "Platforms/iPhoneSimulator.platform",
++        "Platforms/WatchOS.platform",
++        "Platforms/WatchSimulator.platform",
++        "Platforms/AppleTVOS.platform",
++        "Platforms/AppleTVSimulator.platform",
++        "Platforms/XROS.platform",
++        "Platforms/XRSimulator.platform",
++        "Documentation",
++        "Runtimes",
++        "Toolchains/Metal.xctoolchain",
++    ):
++        p = dev / rel
++        if p.exists():
++            shutil.rmtree(p, ignore_errors=True)
++    return xcode_app
++
++
+ def _provision_xcode_from_cache(
+     root_dir: Path,
+     work_dir: Path,
+@@ -694,6 +732,8 @@ def _provision_xcode_from_cache(
+                 f"SHA-256 mismatch for cached Xcode archive: got {actual}, expected {expected}"
+             )
+     try:
++        if archive.suffix.lower() == ".xip":
++            return _extract_xcode_xip(archive, root_dir / "Applications")
+         return _extract_xcode_tar_zst(archive, root_dir / "Applications")
+     finally:
+         # Free disk immediately: ARM runners have little headroom.
+@@ -824,16 +864,301 @@ def provision_xcode(
+     )
+
+
++def accept_guest_xcode_license(root_dir: Path, xcode_app: Path) -> Path:
++    """Record Xcode license acceptance in guest /Library/Preferences/com.apple.dt.Xcode.plist."""
++    license_plist = xcode_app / "Contents" / "Resources" / "LicenseInfo.plist"
++    if not license_plist.is_file():
++        raise FileNotFoundError(f"Missing Xcode license metadata: {license_plist}")
++    license_info = plistlib.loads(license_plist.read_bytes())
++    license_id = str(license_info.get("licenseID") or "").strip()
++    license_type = str(license_info.get("licenseType") or "GM").strip()
++    if not license_id:
++        raise RuntimeError(
++            f"{license_plist} is missing 'licenseID' (keys: {sorted(license_info)})"
++        )
++
++    info_plist = xcode_app / "Contents" / "Info.plist"
++    info = plistlib.loads(info_plist.read_bytes())
++    xcode_version = str(info.get("CFBundleShortVersionString") or "").strip()
++
++    prefs_path = root_dir / "Library" / "Preferences" / "com.apple.dt.Xcode.plist"
++    prefs_path.parent.mkdir(parents=True, exist_ok=True)
++    prefs: dict[str, object] = {}
++    if prefs_path.is_file():
++        prefs = plistlib.loads(prefs_path.read_bytes())
++
++    prefs[f"IDELast{license_type}LicenseAgreedTo"] = license_id
++    if xcode_version:
++        prefs[f"IDEXcodeVersionForAgreedTo{license_type}License"] = xcode_version
++    with open(prefs_path, "wb") as fh:
++        plistlib.dump(prefs, fh, fmt=plistlib.FMT_XML)
++    os.chmod(prefs_path, 0o644)
++    print(
++        f"[stage_rootfs] Recorded Xcode license acceptance ({license_type} {license_id}, Xcode {xcode_version})",
++        flush=True,
++    )
++    return prefs_path
++
++
++def install_guest_xcode_packages(root_dir: Path, xcode_app: Path) -> None:
++    """Extract Xcode Contents/Resources/Packages/*.pkg into guest rootfs (headless runFirstLaunch)."""
++    import bz2
++    import gzip
++    import io
++    import lzma
++    import stat
++    import struct
++    import xml.etree.ElementTree as ET
++    import zlib
++
++    pkg_dir = xcode_app / "Contents" / "Resources" / "Packages"
++    if not pkg_dir.is_dir():
++        return
++    root_resolved = root_dir.resolve()
++
++    def resolve_dir_in_root(parts: list[str]) -> Path:
++        cur = root_resolved
++        hops = 0
++        idx = 0
++        work = list(parts)
++        while idx < len(work):
++            seg = work[idx]
++            idx += 1
++            if not seg or seg == ".":
++                continue
++            if seg == "..":
++                if cur != root_resolved:
++                    cur = cur.parent
++                continue
++            nxt = cur / seg
++            if nxt.is_symlink():
++                hops += 1
++                if hops > 40:
++                    raise RuntimeError(f"Symlink loop while extracting Xcode package: {parts}")
++                target = os.readlink(nxt)
++                target_parts = [p for p in target.split("/") if p]
++                if target.startswith("/"):
++                    cur = root_resolved
++                work = target_parts + work[idx:]
++                idx = 0
++                continue
++            if not nxt.exists():
++                nxt.mkdir(mode=0o755)
++            elif nxt.is_dir() and not os.access(nxt, os.W_OK):
++                os.chmod(nxt, (nxt.stat().st_mode & 0o777) | 0o700)
++            cur = nxt
++        return cur
++
++    def iter_payload_chunks(raw_bytes: bytes):
++        if raw_bytes.startswith(b"pbzx"):
++            pos = 12  # 4-byte magic + 8-byte flags
++            total = len(raw_bytes)
++            while pos + 16 <= total:
++                uncomp_len, comp_len = struct.unpack(">QQ", raw_bytes[pos : pos + 16])
++                pos += 16
++                if uncomp_len == 0 and comp_len == 0:
++                    continue
++                chunk = raw_bytes[pos : pos + comp_len]
++                pos += comp_len
++                if comp_len == uncomp_len:
++                    yield chunk
++                else:
++                    yield lzma.decompress(chunk)
++        elif raw_bytes.startswith(b"\x1f\x8b"):
++            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
++                while data := gz.read(1 << 20):
++                    yield data
++        elif raw_bytes.startswith(b"\xfd7zXZ\x00"):
++            with lzma.LZMAFile(io.BytesIO(raw_bytes)) as xz:
++                while data := xz.read(1 << 20):
++                    yield data
++        elif raw_bytes.startswith(b"BZh"):
++            with bz2.BZ2File(io.BytesIO(raw_bytes)) as bz:
++                while data := bz.read(1 << 20):
++                    yield data
++        else:
++            yield raw_bytes
++
++    def extract_cpio_odc(raw_payload: bytes, base_parts: list[str]) -> int:
++        class _ChunkIO(io.RawIOBase):
++            def __init__(self, it):
++                self._it = iter(it)
++                self._cur = memoryview(b"")
++
++            def readable(self):
++                return True
++
++            def readinto(self, b):
++                while not self._cur:
++                    nxt = next(self._it, None)
++                    if nxt is None:
++                        return 0
++                    self._cur = memoryview(nxt)
++                n = min(len(b), len(self._cur))
++                b[:n] = self._cur[:n]
++                self._cur = self._cur[n:]
++                return n
++
++        reader = io.BufferedReader(_ChunkIO(iter_payload_chunks(raw_payload)), 256 * 1024)
++
++        def read_exact(n: int) -> bytes:
++            data = reader.read(n)
++            if len(data) != n:
++                raise ValueError("Truncated CPIO stream in Xcode package payload")
++            return data
++
++        hardlinks: dict[tuple[int, int], Path] = {}
++        count = 0
++        while True:
++            hdr = read_exact(76)
++            if hdr[:6] != b"070707":
++                raise ValueError(f"Unsupported CPIO magic in Xcode package: {hdr[:6]!r}")
++            dev = int(hdr[6:12], 8)
++            ino = int(hdr[12:18], 8)
++            mode = int(hdr[18:24], 8)
++            nlink = int(hdr[36:42], 8)
++            namesize = int(hdr[59:65], 8)
++            filesize = int(hdr[65:76], 8)
++            raw_name = read_exact(namesize).rstrip(b"\x00").decode("utf-8", errors="surrogateescape")
++            if raw_name == "TRAILER!!!":
++                break
++
++            rel_parts = [p for p in raw_name.split("/") if p and p != "."]
++            if any(p == ".." for p in rel_parts):
++                raise ValueError(f"Unsafe path in Xcode package: {raw_name!r}")
++            full_parts = base_parts + rel_parts
++            if not full_parts:
++                if filesize:
++                    read_exact(filesize)
++                continue
++
++            parent = resolve_dir_in_root(full_parts[:-1])
++            target = parent / full_parts[-1]
++
++            if stat.S_ISDIR(mode):
++                if filesize:
++                    read_exact(filesize)
++                if not target.exists() and not target.is_symlink():
++                    target.mkdir(mode=(mode & 0o777) | 0o700)
++                continue
++
++            if stat.S_ISLNK(mode):
++                link_target = read_exact(filesize).decode("utf-8", errors="surrogateescape")
++                if target.is_symlink() or target.is_file():
++                    target.unlink()
++                elif target.is_dir():
++                    shutil.rmtree(target)
++                os.symlink(link_target, target)
++                count += 1
++                continue
++
++            if stat.S_ISREG(mode):
++                key = (dev, ino)
++                if nlink > 1 and key in hardlinks and hardlinks[key].is_file():
++                    # Skip duplicate/NULLcanary payload on subsequent hardlinks.
++                    rem = filesize
++                    while rem > 0:
++                        rem -= len(read_exact(min(rem, 1 << 20)))
++                    if target.is_symlink() or target.is_file():
++                        target.unlink()
++                    os.link(hardlinks[key], target)
++                    count += 1
++                    continue
++
++                if target.is_symlink() or target.is_file():
++                    target.unlink()
++                with open(target, "wb") as out_fh:
++                    rem = filesize
++                    while rem > 0:
++                        block = read_exact(min(rem, 1 << 20))
++                        out_fh.write(block)
++                        rem -= len(block)
++                os.chmod(target, mode & 0o777)
++                if nlink > 1:
++                    hardlinks[key] = target
++                count += 1
++                continue
++
++            rem = filesize
++            while rem > 0:
++                rem -= len(read_exact(min(rem, 1 << 20)))
++        return count
++
++    def read_xar_member(fh, heap_offset: int, el: ET.Element) -> bytes:
++        data_el = el.find("data")
++        if data_el is None:
++            return b""
++        off = int(data_el.findtext("offset") or "0")
++        length = int(data_el.findtext("length") or "0")
++        enc_el = data_el.find("encoding")
++        style = (enc_el.attrib.get("style", "") if enc_el is not None else "").lower()
++        fh.seek(heap_offset + off)
++        raw = fh.read(length)
++        if "x-gzip" in style or "zlib" in style:
++            try:
++                return zlib.decompress(raw)
++            except zlib.error:
++                return gzip.decompress(raw)
++        if "x-bzip2" in style:
++            return bz2.decompress(raw)
++        return raw
++
++    def extract_xar_pkg(pkg_path: Path) -> int:
++        with open(pkg_path, "rb") as fh:
++            hdr = fh.read(28)
++            if len(hdr) < 28 or hdr[:4] != b"xar!":
++                raise ValueError(f"Not a XAR package: {pkg_path}")
++            _magic, hdr_size, _ver, toc_comp, toc_uncomp, _cksum = struct.unpack(">4sHHQQI", hdr)
++            fh.seek(hdr_size)
++            toc_xml = zlib.decompress(fh.read(toc_comp))
++            if len(toc_xml) != toc_uncomp:
++                raise ValueError(f"Corrupt XAR TOC in {pkg_path}")
++            heap_offset = hdr_size + toc_comp
++            toc = ET.fromstring(toc_xml).find("toc")
++            if toc is None:
++                return 0
++
++            total = 0
++
++            def walk(container: ET.Element) -> None:
++                nonlocal total
++                children = {
++                    (c.findtext("name") or ""): c for c in container.findall("file")
++                }
++                if "Payload" in children:
++                    install_loc = "/"
++                    if "PackageInfo" in children:
++                        pi_bytes = read_xar_member(fh, heap_offset, children["PackageInfo"])
++                        if pi_bytes:
++                            pi_root = ET.fromstring(pi_bytes)
++                            install_loc = pi_root.attrib.get("install-location") or "/"
++                    base_parts = [p for p in install_loc.split("/") if p]
++                    payload_bytes = read_xar_member(fh, heap_offset, children["Payload"])
++                    total += extract_cpio_odc(payload_bytes, base_parts)
++                for child in children.values():
++                    if child.findtext("type") == "directory":
++                        walk(child)
++
++            walk(toc)
++            return total
++
++    for pkg_path in sorted(pkg_dir.glob("*.pkg")):
++        if not pkg_path.is_file():
++            continue
++        installed = extract_xar_pkg(pkg_path)
++        print(f"[stage_rootfs] Installed Xcode package {pkg_path.name} ({installed} files)", flush=True)
++
++
+ GUEST_IDROID_DNS_BUILD_CMD = (
+     "set -eu; "
+     "export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer "
+     "PATH=/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin; "
+     "/usr/bin/xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O1 -fblocks "
+     "-framework CoreFoundation -framework SystemConfiguration "
+-    "/private/tmp/idroid-dns-build/idroid-dns.c -o /usr/libexec/idroid-dns && "
++    "/private/tmp/idroid-dns-build/idroid-dns.c -o /private/tmp/idroid-dns-build/idroid-dns && "
+     "/usr/bin/codesign -f -s - --entitlements /private/tmp/idroid-dns-build/idroid-dns.entitlements "
+-    "/usr/libexec/idroid-dns && "
+-    "chmod 0755 /usr/libexec/idroid-dns"
++    "/private/tmp/idroid-dns-build/idroid-dns && "
++    "chmod 0755 /private/tmp/idroid-dns-build/idroid-dns"
+ )
+
+
+@@ -908,6 +1233,11 @@ def compile_and_stage_guest_idroid_dns(
+             ],
+             check=True,
+         )
++        built_bin = build_tmp / "idroid-dns"
++        if not built_bin.is_file():
++            raise RuntimeError(f"Guest idroid-dns build did not produce {built_bin}")
++        shutil.copy2(built_bin, target_bin)
++        os.chmod(target_bin, 0o755)
+     finally:
+         if build_tmp.exists():
+             shutil.rmtree(build_tmp, ignore_errors=True)
+@@ -1115,6 +1445,9 @@ def stage_environment(
+         xcode_archive_path=xcode_archive_path,
+     )
+
++    accept_guest_xcode_license(root_dir, xcode_app)
++    install_guest_xcode_packages(root_dir, xcode_app)
++
+     # Strict post-Xcode sequence:
+     # 1) Compile & sign guest /usr/libexec/idroid-dns (or use explicit prebuilt override)
+     # 2) Run fwprep job -root to register idroid-dns (refreshes launchd.plist from .orig)

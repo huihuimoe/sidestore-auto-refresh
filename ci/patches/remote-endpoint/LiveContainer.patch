@@ -1,0 +1,251 @@
+diff --git a/LiveContainerSwiftUI/App/AppDelegate.swift b/LiveContainerSwiftUI/App/AppDelegate.swift
+index b51f434698c97ffb9ea25040c7b65f081b7eaab8..4dc55d6dce84ed5b04ff546ee0ef22becb66c2e3 100644
+--- a/LiveContainerSwiftUI/App/AppDelegate.swift
++++ b/LiveContainerSwiftUI/App/AppDelegate.swift
+@@ -527,6 +527,20 @@ final class LiveContainerVPNPathObservation {
+ // One-shot checks owned by an actual refresh run. No idle monitoring.
+ @MainActor
+ enum LiveContainerNetworkPreflight {
++    static func usesLocalVPN() async throws -> Bool {
++        let reply = try await V3ServiceBridge.shared.request(operation: "settingsGet")
++        guard let flags = reply["bools"] as? [String: Bool], let local = flags["useLocalVPN"] else {
++            throw failure(5, "Could not read the SideStore connection mode.")
++        }
++        if !local {
++            guard let strings = reply["strings"] as? [String: String],
++                  let ip = strings["RemoteServerIp"], !ip.isEmpty else {
++                throw failure(5, "Save a Device IP in Connection before using a remote endpoint.")
++            }
++        }
++        return local
++    }
++
+     private static let pendingKey = "liveContainerPendingVPNRefresh"
+     private static var defaults: UserDefaults { LiveContainerAutoRefreshScheduler.defaults }
+
+@@ -823,6 +837,12 @@ enum LiveContainerNetworkPreflight {
+     enum Disposition {
+         case tunnelInterfaceObserved(activationAttempted: Bool)
+         case deferredToOwnedProbe
++        case remoteEndpoint
++
++        var allowVPNRecovery: Bool {
++            if case .remoteEndpoint = self { return false }
++            return true
++        }
+
+         var activationAttempted: Bool {
+             if case .tunnelInterfaceObserved(let attempted) = self { return attempted }
+@@ -832,7 +852,7 @@ enum LiveContainerNetworkPreflight {
+         var ledgerStatus: String {
+             switch self {
+             case .tunnelInterfaceObserved: return "passed"
+-            case .deferredToOwnedProbe: return "deferred_to_owned_probe"
++            case .deferredToOwnedProbe, .remoteEndpoint: return "deferred_to_owned_probe"
+             }
+         }
+     }
+@@ -847,6 +867,10 @@ enum LiveContainerNetworkPreflight {
+         try Task.checkCancellation()
+         guard ownsRun() else { throw CancellationError() }
+         print("[AUTO_REFRESH] WIFI_PREFLIGHT_PASS")
++        let local = try await usesLocalVPN()
++        try Task.checkCancellation()
++        guard ownsRun() else { throw CancellationError() }
++        if !local { return .remoteEndpoint }
+         var activationAttempted = false
+         var tunnelPresent = hasTunnelInterface()
+         recordActivation(LiveContainerVPNActivationEvidence.initial(tunnelPresent: tunnelPresent), runID: runID)
+@@ -1397,6 +1421,7 @@ enum LiveContainerAutoRefreshScheduler {
+
+     private static func performRefreshWithVPNRecovery(runID: UUID, source: String,
+                                                        hasBackgroundTask: Bool,
++                                                       allowVPNRecovery: Bool,
+                                                        activationAlreadyAttempted: Bool,
+                                                        requestID: String?,
+                                                        ownsNetworkRun: @escaping @MainActor () -> Bool) async throws {
+@@ -1407,7 +1432,7 @@ enum LiveContainerAutoRefreshScheduler {
+             let verification = verifyRefreshManifest(runID: runID.uuidString)
+             if !verification.hostHandoff, let failure = verification.failure { throw failure }
+         }, mayRecover: { error in
+-            LiveContainerVPNRefreshRecoveryPolicy.permitsRecovery(error: error,
++            allowVPNRecovery && LiveContainerVPNRefreshRecoveryPolicy.permitsRecovery(error: error,
+                 runID: runID.uuidString, source: source, hasBackgroundTask: hasBackgroundTask,
+                 activationAlreadyAttempted: activationAlreadyAttempted,
+                 activeRunID: activeRun?.uuidString == runID.uuidString
+@@ -1940,7 +1965,8 @@ enum LiveContainerAutoRefreshScheduler {
+                 ? "NETWORK_PREFLIGHT_DEFERRED" : "NETWORK_PREFLIGHT_PASS"
+             print("[LIVE_CONTAINER_REFRESH] \(preflightMarker) run_id=\(runID.uuidString) request_id=\(correlatedRequestID ?? "none") origin=\(correlatedOrigin ?? "unknown")")
+             try await performRefreshWithVPNRecovery(runID: runID, source: source,
+-                hasBackgroundTask: task != nil, activationAlreadyAttempted: preflight.activationAttempted,
++                hasBackgroundTask: task != nil, allowVPNRecovery: preflight.allowVPNRecovery,
++                activationAlreadyAttempted: preflight.activationAttempted,
+                 requestID: correlatedRequestID, ownsNetworkRun: ownsNetworkRun)
+             markRunVerifying(runID: runID.uuidString,
+                              manifest: defaults.dictionary(forKey: verificationKey))
+diff --git a/LiveContainerSwiftUI/Views/V3ConnectionGuideView.swift b/LiveContainerSwiftUI/Views/V3ConnectionGuideView.swift
+index c3e7c0190849dd27ce982b4e1f91765c76b9a510..0ee135fbfeae04a64493e50a2dc04385d226efe1 100644
+--- a/LiveContainerSwiftUI/Views/V3ConnectionGuideView.swift
++++ b/LiveContainerSwiftUI/Views/V3ConnectionGuideView.swift
+@@ -97,6 +97,8 @@ extension View {
+     func goesOnWithVPN(after problem: V3ConnectionProblem?, waiting: Binding<Bool>, goOn: @escaping () -> Bool) -> some View {
+         task(id: problem) { @MainActor in
+             guard let vpn = V3VPNReturn(problem: problem, vpnConnected: V3VPNApp.isConnected, now: Date()) else { return }
++            guard (try? await LiveContainerNetworkPreflight.usesLocalVPN()) == true,
++                  !Task.isCancelled else { return }
+             waiting.wrappedValue = true
+             defer { waiting.wrappedValue = false }
+             while !Task.isCancelled {
+diff --git a/LiveContainerSwiftUI/Views/V3UnifiedShell.swift b/LiveContainerSwiftUI/Views/V3UnifiedShell.swift
+index dd53a54121347468ea7a9bba3c1e191710bc63f0..11db680d3a4c3c1c7ea09abf80e7f8faa8fdf3c3 100644
+--- a/LiveContainerSwiftUI/Views/V3UnifiedShell.swift
++++ b/LiveContainerSwiftUI/Views/V3UnifiedShell.swift
+@@ -7753,6 +7753,7 @@ enum V3IPAStaging {
+ }
+
+ import SwiftUI
++import Darwin
+ import Combine
+ import SideStoreSupport
+ import UniformTypeIdentifiers
+@@ -13448,6 +13449,15 @@ struct V3OperationSheet: View {
+         }
+         vpnTask = Task { @MainActor in
+             do {
++                let local = try await LiveContainerNetworkPreflight.usesLocalVPN()
++                guard ownsAttempt(), local else {
++                    if ownsAttempt() {
++                        connectionProblem = nil
++                        whatToDo = "Check the remote Device IP, Wi-Fi and pairing before retrying."
++                    }
++                    connectingVPN = false
++                    return
++                }
+                 try await LiveContainerNetworkPreflight.enableInForeground(runID: sessionID, resumesRefresh: false)
+                 try await LiveContainerNetworkPreflight.settleAfterActivation(ownsRun: ownsAttempt)
+                 guard ownsAttempt() else { connectingVPN = false; return }
+@@ -17265,7 +17275,8 @@ final class V3SettingsStore: ObservableObject {
+         defer { loadingRequest = false }
+         do {
+             let reply = try await V3ServiceBridge.shared.request(operation: "settingsGet")
+-            let readBools = reply["bools"] as? [String: Bool] ?? [:]
++            var readBools = reply["bools"] as? [String: Bool] ?? [:]
++            readBools["remoteReachable"] = reply["remoteReachable"] as? Bool
+             let readStrings = reply["strings"] as? [String: String] ?? [:]
+             let readInts = reply["ints"] as? [String: Int] ?? [:]
+             bools = writeGenerations.mergingSnapshot(readBools, into: bools, captured: capturedWrites)
+@@ -17467,7 +17478,47 @@ struct V3TextRow: View {
+ struct V3ConnectionView: View {
+     @Environment(\.scenePhase) private var scenePhase
+     @StateObject private var store = V3SettingsStore()
++    @State private var useLocal = true
++    @State private var address = ""
+     @State private var port = ""
++    @State private var saving = false
++
++    private var ip: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
++    private var validIP: Bool {
++        guard !ip.utf8.contains(0) else { return false }
++        var v4 = in_addr()
++        var v6 = in6_addr()
++        return inet_pton(AF_INET, ip, &v4) == 1 ||
++            (store.bools["acceptIPv6ConnectionConfig"] == true && inet_pton(AF_INET6, ip, &v6) == 1)
++    }
++
++    private var pairingPort: UInt16? { port.isEmpty ? 0 : UInt16(port) }
++
++    private func write(_ payload: [String: Any]) async throws {
++        let reply = try await V3ServiceBridge.shared.request(operation: "settingsSet", payload: payload)
++        _ = await V3ServiceBridge.shared.acknowledgeDirectRecoveryAfterSuccess(reply, operation: "settingsSet")
++    }
++
++    private func saveConnection() async {
++        guard !saving, let pairingPort, useLocal || validIP else { return }
++        saving = true
++        defer { saving = false }
++        do {
++            if Int(pairingPort) != store.ints["remotePairingPortOverride"] {
++                try await write(["key": "remotePairingPortOverride", "type": "int", "int": Int(pairingPort)])
++            }
++            if useLocal {
++                try await write(["key": "useLocalVPN", "type": "bool", "bool": true])
++            } else {
++                try await write(["key": "RemoteServerIp", "type": "string", "string": ip])
++            }
++            await store.load()
++        } catch {
++            await store.load()
++            store.message = V3FailureGuidance.message(error)
++        }
++    }
++
+     var body: some View {
+         let _ = scenePhase // Looks for the VPN app again after a visit to the App Store.
+         List {
+@@ -17477,30 +17528,50 @@ struct V3ConnectionView: View {
+             Section("Connection") {
+                 V3ToggleRow(store: store, title: "Always Show VPN Configuration", key: "alwaysShowWireGuardConfig")
+                 V3ToggleRow(store: store, title: "Accept IPv6 Connections", key: "acceptIPv6ConnectionConfig")
+-                V3ToggleRow(store: store, title: "Use Local VPN", key: "useLocalVPN")
++                Toggle("Use Local VPN", isOn: $useLocal)
++            }
++            if !useLocal {
++                Section("Remote Endpoint") {
++                    TextField("Device IP", text: $address)
++                        .textInputAutocapitalization(.never)
++                        .disableAutocorrection(true)
++                        .keyboardType(.asciiCapable)
++                    if !validIP {
++                        Text("Enter an IPv4 address or enable IPv6 and enter an IPv6 address.")
++                            .font(.footnote)
++                    } else if store.bools["useLocalVPN"] == false, ip == store.strings["RemoteServerIp"],
++                              pairingPort.map({ Int($0) }) == store.ints["remotePairingPortOverride"] {
++                        Text(store.bools["remoteReachable"] == true ? "Reachable" : "Unreachable")
++                    }
++                }
++            }
++            Section {
+                 VStack(alignment: .leading, spacing: 4) {
+                     Text("Remote Pairing Port Override (0 = default)").font(.subheadline)
+-                    TextField("0", text: $port, onCommit: {
+-                        store.setInt("remotePairingPortOverride", Int(port) ?? 0)
+-                    })
+-                    .textFieldStyle(.roundedBorder)
+-                    .keyboardType(.numberPad)
+-                    .disabled(!store.loaded)
++                    TextField("0", text: $port)
++                        .textFieldStyle(.roundedBorder)
++                        .keyboardType(.numberPad)
++                    if pairingPort == nil { Text("Enter a port from 0 to 65535.").font(.footnote) }
+                 }
+                 .padding(.vertical, 2)
+-                .onReceive(store.$ints) { ints in
+-                    if let value = ints["remotePairingPortOverride"] {
+-                        port = String(value)
+-                    }
+-                }
++                Button("Save Connection") { Task { await saveConnection() } }
++                    .disabled(pairingPort == nil || (!useLocal && !validIP))
+             }
+-            Section {
+-                V3ConnectionLinks(links: V3VPNApp.isInstalled ? [.localDevVPN, .guide] : [.wireGuard, .guide])
+-                if !V3VPNApp.isInstalled || store.bools["enableEMPforWireguard"] == true { V3WireGuardTipView() }
++            if useLocal {
++                Section {
++                    V3ConnectionLinks(links: V3VPNApp.isInstalled ? [.localDevVPN, .guide] : [.wireGuard, .guide])
++                    if !V3VPNApp.isInstalled || store.bools["enableEMPforWireguard"] == true { V3WireGuardTipView() }
++                }
+             }
+         }
++        .disabled(!store.loaded || saving)
+         .listStyle(.insetGrouped)
+         .navigationTitle("Connection")
+-        .task { await store.load() }
++        .task {
++            await store.load()
++            useLocal = store.bools["useLocalVPN"] ?? true
++            address = store.strings["RemoteServerIp"] ?? ""
++            port = String(store.ints["remotePairingPortOverride"] ?? 0)
++        }
+     }
+ }
